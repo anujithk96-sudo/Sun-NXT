@@ -28,6 +28,8 @@ API_ID = os.getenv("API_ID", "")
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN", "")
 COOKIE_FILE = os.getenv("COOKIE_FILE", "cookies.txt")
+# Public Indian proxy (can be overridden with the PROXY environment variable).
+PROXY = os.getenv("PROXY", "http://168.138.114.90:7890").strip()
 
 if not API_ID.isdigit() or not API_HASH or not BOT_TOKEN:
     raise RuntimeError("Set API_ID, API_HASH and BOT_TOKEN in your .env file or environment.")
@@ -118,12 +120,14 @@ def ydl_base_options():
         "no_warnings": True,
         "noplaylist": True,
         "nocolor": True,
-        "socket_timeout": 30,
-        "retries": 5,
-        "extractor_retries": 3,
-        "fragment_retries": 10,
+        "socket_timeout": 60,
+        "retries": 10,
+        "extractor_retries": 5,
+        "fragment_retries": 20,
         "file_access_retries": 5,
     }
+    if PROXY:
+        opts["proxy"] = PROXY
     if os.path.isfile(COOKIE_FILE):
         opts["cookiefile"] = COOKIE_FILE
     return opts
@@ -517,7 +521,7 @@ async def quality_callback(client, callback: CallbackQuery):
         opts.update({
             "outtmpl": output_template,
             "continuedl": True,
-            "concurrent_fragment_downloads": 4,
+            "concurrent_fragment_downloads": 8,
             "progress_hooks": [
                 progress_hook(uid, status, client, title=f"Downloading {label}")
             ],
