@@ -3,6 +3,7 @@ import html
 import logging
 import os
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -30,6 +31,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN", "")
 COOKIE_FILE = os.getenv("COOKIE_FILE", "cookies.txt")
 # Optional proxy. Leave empty to use direct connection; public proxy returned HTTP 403.
 PROXY = os.getenv("PROXY", "").strip()
+
+# DRM keys & stream engine settings
+MANUAL_DRM_KEYS = os.getenv("MANUAL_DRM_KEYS", "").strip()
+CDM_PATH = os.getenv("CDM_PATH", "").strip()
+STREAM_ENGINE = os.getenv("STREAM_ENGINE", "auto").strip()
 
 if not API_ID.isdigit() or not API_HASH or not BOT_TOKEN:
     raise RuntimeError("Set API_ID, API_HASH and BOT_TOKEN in your .env file or environment.")
@@ -64,6 +70,86 @@ def sanitize_filename(name_str: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "_", str(name_str or "")).strip().strip(".")
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned[:120] or "OTT_Video"
+
+
+def parse_drm_keys(raw: str = MANUAL_DRM_KEYS) -> list[tuple[str, str]]:
+    """Parse 'kid:key' or 'kid1:key1,kid2:key2' into [(kid, key), ...]."""
+    keys = []
+    for item in (raw or "").replace(";", ",").split(","):
+        if ":" in item:
+            kid, key = item.split(":", 1)
+            kid, key = kid.strip(), key.strip()
+            if kid and key:
+                keys.append((kid, key))
+    return keys
+
+
+def run_stream_download(
+    stream_url: str,
+    out_name: str,
+    height: int | None = None,
+    drm_keys: list[tuple[str, str]] | None = None,
+    cookie_file: str = COOKIE_FILE,
+) -> str | None:
+    """Download stream with DRM keys & cookies using N_m3u8DL-RE, yt-dlp, or ffmpeg."""
+    DOWNLOAD_DIR.mkdir(exist_ok=True)
+    keys = drm_keys if drm_keys is not None else parse_drm_keys()
+    safe = sanitize_filename(out_name)
+    has_cookies = bool(cookie_file and os.path.isfile(cookie_file))
+
+    nm3u8 = shutil.which("N_m3u8DL-RE")
+    ytdlp = shutil.which("yt-dlp")
+    ffmpeg = shutil.which("ffmpeg")
+
+    if STREAM_ENGINE in ("auto", "nm3u8dl") and nm3u8:
+        cmd = [nm3u8, stream_url, "--save-dir", str(DOWNLOAD_DIR), "--save-name", safe]
+        if height:
+            cmd += ["-sv", f'res="*":for=best:maxres={height}']
+        for kid, key in keys:
+            cmd += ["--key", f"{kid}:{key}"]
+        if subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0:
+            for ext in (".mkv", ".mp4", ".ts", ".webm"):
+                p = DOWNLOAD_DIR / f"{safe}{ext}"
+                if p.is_file() and p.stat().st_size > 0:
+                    return str(p)
+
+    if STREAM_ENGINE in ("auto", "yt-dlp") and ytdlp:
+        fmt = f"bestvideo[height<={height}]+bestaudio/best[height<={height}]" if height else "bestvideo+bestaudio/best"
+        cmd = [
+            ytdlp,
+            stream_url,
+            "-f",
+            fmt,
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            str(DOWNLOAD_DIR / f"{safe}.%(ext)s"),
+        ]
+        if has_cookies:
+            cmd += ["--cookies", cookie_file]
+        for kid, key in keys:
+            cmd += ["--key", f"{kid}:{key}"]
+        if subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0:
+            for ext in (".mp4", ".mkv", ".webm"):
+                p = DOWNLOAD_DIR / f"{safe}{ext}"
+                if p.is_file() and p.stat().st_size > 0:
+                    return str(p)
+
+    if STREAM_ENGINE in ("auto", "ffmpeg") and ffmpeg:
+        out_file = DOWNLOAD_DIR / f"{safe}.mp4"
+        cmd = [ffmpeg, "-y"]
+        if has_cookies:
+            try:
+                cookie_hdr = Path(cookie_file).read_text(encoding="utf-8", errors="ignore").strip()
+                if cookie_hdr:
+                    cmd += ["-headers", f"Cookie: {cookie_hdr}"]
+            except Exception:
+                pass
+        cmd += ["-i", stream_url, "-c", "copy", str(out_file)]
+        if subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0 and out_file.is_file():
+            return str(out_file)
+
+    return None
 
 
 def get_video_duration(file_path: str) -> int:
@@ -128,7 +214,7 @@ def ydl_base_options():
     }
     if PROXY:
         opts["proxy"] = PROXY
-    if os.path.isfile(COOKIE_FILE):
+    if COOKIE_FILE and os.path.isfile(COOKIE_FILE):
         opts["cookiefile"] = COOKIE_FILE
     return opts
 
