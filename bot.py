@@ -28,8 +28,8 @@ API_ID = os.getenv("API_ID", "")
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN", "")
 COOKIE_FILE = os.getenv("COOKIE_FILE", "cookies.txt")
-# Public Indian proxy (can be overridden with the PROXY environment variable).
-PROXY = os.getenv("PROXY", "http://168.138.114.90:7890").strip()
+# Optional proxy. Leave empty to use direct connection; public proxy returned HTTP 403.
+PROXY = os.getenv("PROXY", "").strip()
 
 if not API_ID.isdigit() or not API_HASH or not BOT_TOKEN:
     raise RuntimeError("Set API_ID, API_HASH and BOT_TOKEN in your .env file or environment.")
