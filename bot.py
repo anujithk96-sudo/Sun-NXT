@@ -8,6 +8,7 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yt_dlp
 from dotenv import load_dotenv
@@ -70,6 +71,44 @@ def sanitize_filename(name_str: str) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|]+', "_", str(name_str or "")).strip().strip(".")
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned[:120] or "OTT_Video"
+
+
+def parse_sunnxt_url(url: str) -> dict:
+    """Extract Sun NXT slug, show_id, and content_id from detail URLs."""
+    parsed = urlparse((url or "").strip())
+    parts = [p for p in (parsed.path or "").split("/") if p]
+
+    slug = parts[0] if parts else "SunNXT_Video"
+    show_id = None
+    content_id = None
+
+    if "detail" in parts:
+        idx = parts.index("detail")
+        if len(parts) > idx + 1 and parts[idx + 1].isdigit():
+            show_id = parts[idx + 1]
+        if len(parts) > idx + 2 and parts[idx + 2].isdigit():
+            content_id = parts[idx + 2]
+
+    readable_title = re.sub(r"\s+", " ", slug.replace("-", " ")).strip().title() or "SunNXT_Video"
+    return {
+        "slug": slug,
+        "title": readable_title,
+        "show_id": show_id,
+        "content_id": content_id,
+    }
+
+
+def detect_link_type(url: str) -> str:
+    """Identify Sun NXT links, direct manifest streams (.m3u8/.mpd), or standard URLs."""
+    parsed = urlparse((url or "").strip())
+    host = (parsed.netloc or "").lower()
+    path = (parsed.path or "").lower()
+
+    if path.endswith((".m3u8", ".mpd")) or ".m3u8" in path or ".mpd" in path:
+        return "manifest"
+    if "sunnxt.com" in host:
+        return "sunnxt"
+    return "standard"
 
 
 def parse_drm_keys(raw: str = MANUAL_DRM_KEYS) -> list[tuple[str, str]]:
@@ -323,12 +362,14 @@ async def show_quality_buttons(
     user_id: int,
     url: str,
     title: str,
+    link_type: str = "standard",
     has_audio: bool = True,
     note: str = "",
 ):
     PENDING[user_id] = {
         "url": url,
         "title": title,
+        "link_type": link_type,
         "has_audio": has_audio,
     }
     safe_title = html.escape(title[:300])
@@ -364,7 +405,41 @@ async def fetch_link(message, url):
         "⏳ Preparing quality options..."
     )
 
+    link_type = detect_link_type(url)
+
     try:
+        if link_type == "sunnxt":
+            meta = parse_sunnxt_url(url)
+            info_parts = []
+            if meta["show_id"]:
+                info_parts.append(f"Show ID: {meta['show_id']}")
+            if meta["content_id"]:
+                info_parts.append(f"Episode ID: {meta['content_id']}")
+            id_text = " | ".join(info_parts) if info_parts else "ID not found in URL"
+
+            await show_quality_buttons(
+                status,
+                user_id,
+                url,
+                title=meta["title"],
+                link_type="sunnxt",
+                has_audio=False,
+                note=f"Sun NXT detected ({id_text}). Direct webpage URLs still need a stream (.m3u8/.mpd) URL to download.",
+            )
+            return
+
+        if link_type == "manifest":
+            await show_quality_buttons(
+                status,
+                user_id,
+                url,
+                title="Direct Stream (.m3u8 / .mpd)",
+                link_type="manifest",
+                has_audio=False,
+                note="Direct stream manifest detected; stream downloader will be used.",
+            )
+            return
+
         opts = ydl_base_options()
         opts.update({
             "skip_download": True,
@@ -394,6 +469,7 @@ async def fetch_link(message, url):
             user_id,
             url,
             title=title,
+            link_type="standard",
             has_audio=True if not info else has_audio,
         )
 
@@ -405,6 +481,7 @@ async def fetch_link(message, url):
             user_id,
             url,
             title="Video Link",
+            link_type=link_type,
             has_audio=True,
             note=err_clean,
         )
@@ -417,7 +494,7 @@ async def fetch_link(message, url):
 async def start_handler(client, message):
     await message.reply_text(
         "🎬 OTT Video Bot\n\n"
-        "Send a video link to see quality and Audio MP3 buttons first.\n"
+        "Send a video link (or .m3u8/.mpd / Sun NXT link) to see quality options first.\n"
         "Downloading starts only after you select an option.\n\n"
         "/help - Help\n"
         "/status - Current status\n"
@@ -598,63 +675,102 @@ async def quality_callback(client, callback: CallbackQuery):
     thumb_path = None
 
     try:
-        output_template = str(
-            DOWNLOAD_DIR
-            / f"%(title).120B_{uid}_{uuid.uuid4().hex[:8]}.%(ext)s"
-        )
+        link_type = pending.get("link_type") or detect_link_type(pending["url"])
 
-        opts = ydl_base_options()
-        opts.update({
-            "outtmpl": output_template,
-            "continuedl": True,
-            "concurrent_fragment_downloads": 8,
-            "progress_hooks": [
-                progress_hook(uid, status, client, title=f"Downloading {label}")
-            ],
-        })
+        if link_type == "sunnxt" and not is_audio:
+            height = int(choice)
+            stream_file = await asyncio.to_thread(
+                run_stream_download,
+                pending["url"],
+                f"{pending['title']}_{uid}",
+                height,
+                parse_drm_keys(),
+                COOKIE_FILE,
+            )
+            if not stream_file or not os.path.isfile(stream_file):
+                raise RuntimeError(
+                    "Sun NXT webpage URL is not directly supported by yt-dlp, "
+                    "and no downloadable stream was returned. "
+                    "Provide a direct .m3u8/.mpd stream URL (and DRM keys if encrypted)."
+                )
+            raw_file = stream_file
+            dl_info = {"title": pending["title"]}
 
-        if is_audio:
+        elif link_type == "manifest" and not is_audio:
+            height = int(choice)
+            stream_file = await asyncio.to_thread(
+                run_stream_download,
+                pending["url"],
+                f"{pending['title']}_{uid}",
+                height,
+                parse_drm_keys(),
+                COOKIE_FILE,
+            )
+            if not stream_file or not os.path.isfile(stream_file):
+                raise RuntimeError(
+                    "Stream download failed. Check the .m3u8/.mpd URL, cookies, or MANUAL_DRM_KEYS."
+                )
+            raw_file = stream_file
+            dl_info = {"title": pending["title"]}
+
+        else:
+            output_template = str(
+                DOWNLOAD_DIR
+                / f"%(title).120B_{uid}_{uuid.uuid4().hex[:8]}.%(ext)s"
+            )
+
+            opts = ydl_base_options()
             opts.update({
-                "format": "bestaudio/best",
-                "postprocessors": [
-                    {
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": "192",
-                    }
+                "outtmpl": output_template,
+                "continuedl": True,
+                "concurrent_fragment_downloads": 8,
+                "progress_hooks": [
+                    progress_hook(uid, status, client, title=f"Downloading {label}")
                 ],
             })
-            expected_exts = (".mp3", ".m4a", ".opus", ".ogg", ".wav")
-        else:
-            height = int(choice)
-            opts.update({
-                "format": (
-                    f"bestvideo[height={height}]+bestaudio/"
-                    f"bestvideo[height<={height}]+bestaudio/"
-                    f"best[height<={height}]/best"
-                ),
-                "merge_output_format": "mp4",
-            })
-            expected_exts = (".mp4", ".mkv", ".webm", ".mov")
 
-        def run_download():
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                if uid in CANCELLED:
-                    raise Exception("Task cancelled by user.")
-                info = ydl.extract_info(
-                    pending["url"],
-                    download=True,
-                )
-                resolved = find_downloaded_file(
-                    ydl,
-                    info,
-                    uid,
-                    expected_exts,
-                    fallback_path=output_template,
-                )
-                return resolved, info
+            if is_audio:
+                opts.update({
+                    "format": "bestaudio/best",
+                    "postprocessors": [
+                        {
+                            "key": "FFmpegExtractAudio",
+                            "preferredcodec": "mp3",
+                            "preferredquality": "192",
+                        }
+                    ],
+                })
+                expected_exts = (".mp3", ".m4a", ".opus", ".ogg", ".wav")
+            else:
+                height = int(choice)
+                opts.update({
+                    "format": (
+                        f"bestvideo[height={height}]+bestaudio/"
+                        f"bestvideo[height<={height}]+bestaudio/"
+                        f"best[height<={height}]/best"
+                    ),
+                    "merge_output_format": "mp4",
+                })
+                expected_exts = (".mp4", ".mkv", ".webm", ".mov")
 
-        raw_file, dl_info = await asyncio.to_thread(run_download)
+            def run_download():
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    if uid in CANCELLED:
+                        raise Exception("Task cancelled by user.")
+                    info = ydl.extract_info(
+                        pending["url"],
+                        download=True,
+                    )
+                    resolved = find_downloaded_file(
+                        ydl,
+                        info,
+                        uid,
+                        expected_exts,
+                        fallback_path=output_template,
+                    )
+                    return resolved, info
+
+            raw_file, dl_info = await asyncio.to_thread(run_download)
 
         if uid in CANCELLED:
             raise RuntimeError("Task cancelled by user.")
