@@ -10,8 +10,8 @@
 - `apt.txt` — system packages for Apt-based buildpacks (includes FFmpeg).
 - `Dockerfile` — Docker image definition with FFmpeg and Python dependencies.
 
-## Termux setup
-1. Install Termux packages:
+## setup
+1. Install  packages:
    ```sh
    pkg update && pkg upgrade -y
    pkg install python ffmpeg -y
