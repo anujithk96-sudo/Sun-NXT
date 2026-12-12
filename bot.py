@@ -1,3 +1,11 @@
+from dotenv import load_dotenv
+load_dotenv(dotenv_path=__import__('pathlib').Path(__file__).resolve().parent / '.env')
+import asyncio
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 import asyncio
 import html
 import logging
@@ -5,563 +13,607 @@ import os
 import re
 import subprocess
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
-import requests
 import yt_dlp
-from hachoir.metadata import extractMetadata
-from hachoir.parser import createParser
 from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
+# ---------------------------------------------------------
+# Multi-OTT Telegram Downloader
+# Uses yt-dlp only for streams that the installed extractor
+# or generic extractor can legitimately access.
+# It does not bypass DRM, subscriptions, or access controls.
+# ---------------------------------------------------------
+
 logging.basicConfig(
-    level=logging.INFO,
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
-logger = logging.getLogger(__name__)
+LOGGER = logging.getLogger("multi-ott-bot")
 
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
-ZEE5_USER_URLS = {}
-ZEE5_USER_THUMBNAILS = {}
-ZEE5_CANCEL_REQUESTS = set()
+QUALITIES = [240, 360, 480, 720, 1080]
+DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", "downloads"))
+THUMB_DIR = Path(os.getenv("THUMB_DIR", "thumbnails"))
+MAX_TITLE_LENGTH = 150
 
-# ആവശ്യമുള്ള ക്വാളിറ്റികൾ (240p മുതൽ 1080p വരെ)
-ZEE5_QUALITIES = [240, 360, 480, 720, 1080]
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+USER_JOBS = {}          # user_id -> job information
+CANCEL_REQUESTS = set()
+ACTIVE_DOWNLOADS = set()
 
 
-def get_zee5_cookie_file():
-    env_cookie = os.getenv("ZEE5_COOKIES", "").strip()
-    if env_cookie and os.path.isfile(env_cookie) and os.path.getsize(env_cookie) > 0:
-        return env_cookie
-    if os.path.isfile("cookies.txt") and os.path.getsize("cookies.txt") > 0:
+def validate_config():
+    missing = []
+    if not API_ID:
+        missing.append("API_ID")
+    if not API_HASH:
+        missing.append("API_HASH")
+    if not BOT_TOKEN:
+        missing.append("BOT_TOKEN")
+    if missing:
+        raise RuntimeError("Missing environment variables: " + ", ".join(missing))
+
+
+def get_cookie_file():
+    candidate = os.getenv("COOKIES_FILE", os.getenv("SUNNXT_COOKIES", "")).strip()
+    if candidate and Path(candidate).is_file() and Path(candidate).stat().st_size:
+        return candidate
+    if Path("cookies.txt").is_file() and Path("cookies.txt").stat().st_size:
         return "cookies.txt"
     return None
 
 
-def clean_ansi(text_val) -> str:
-    return ANSI_ESCAPE_RE.sub("", str(text_val or "")).strip()
-
-
-def build_zee5_buttons():
-    rows = []
-    for i in range(0, len(ZEE5_QUALITIES), 2):
-        pair = ZEE5_QUALITIES[i : i + 2]
-        rows.append([
-            InlineKeyboardButton(f"📹 {q}p", callback_data=f"z5_vid|{q}")
-            for q in pair
-        ])
-    # MP3 ഓഡിയോ ബട്ടൺ
-    rows.append([
-        InlineKeyboardButton("🎵 MP3 Audio", callback_data="z5_mp3")
-    ])
-    return InlineKeyboardMarkup(rows)
-
-
-def sanitize_filename(name_str: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", str(name_str or "")).strip().strip(".")
-    cleaned = re.sub(r"\s+", " ", cleaned)
-    return cleaned[:120] or "ZEE5_Video"
-
-
-def fetch_title_from_webpage(url: str):
-    cookie_file = get_zee5_cookie_file()
-    cookies_dict = {}
-    if cookie_file:
-        try:
-            with open(cookie_file, encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if not line.strip() or line.startswith("#"):
-                        continue
-                    parts = line.strip().split("\t")
-                    if len(parts) >= 7:
-                        cookies_dict[parts[5]] = parts[6]
-        except Exception:
-            pass
-
+def is_supported_url(url):
+    """Accept ordinary HTTP(S) URLs; yt-dlp decides whether an extractor exists."""
     try:
-        headers = {
+        parsed = urlparse(url)
+        return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+    except Exception:
+        return False
+
+
+def provider_name(url):
+    host = (urlparse(url).hostname or "video site").lower()
+    host = host.removeprefix("www.")
+    return host.split(".")[0].replace("-", " ").title()
+
+
+def sanitize_filename(value):
+    value = re.sub(r'[\\/:*?"<>|]+', "_", str(value or "OTT_Video"))
+    value = re.sub(r"[\x00-\x1f]+", "", value)
+    value = re.sub(r"\s+", " ", value).strip(" ._")
+    return (value[:MAX_TITLE_LENGTH] or "SunNXT_Video")
+
+
+def get_base_ydl_opts(cookie_file=None):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": 30,
+        "continuedl": True,
+        "overwrites": False,
+        "ignoreerrors": False,
+        "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
                 "Chrome/124.0.0.0 Safari/537.36"
             ),
-            "Referer": "https://www.zee5.com/",
-        }
-        resp = requests.get(url, headers=headers, cookies=cookies_dict or None, timeout=8)
-        if resp.status_code == 200 and resp.text:
-            og_match = re.search(
-                r'<meta[^>]+(?:property|name)=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
-                resp.text,
-                re.IGNORECASE,
-            )
-            if og_match:
-                return html.unescape(og_match.group(1)).strip()
-            title_match = re.search(
-                r"<title[^>]*>(.*?)</title>", resp.text, re.IGNORECASE | re.DOTALL
-            )
-            if title_match:
-                raw_t = re.sub(r"\s+", " ", html.unescape(title_match.group(1))).strip()
-                raw_t = re.split(r"\s*[|\-–—]\s*(?:ZEE5|Zee5)\b", raw_t, maxsplit=1)[0].strip()
-                if raw_t:
-                    return raw_t
-    except Exception:
-        pass
-    return None
+        },
+    }
+    if cookie_file:
+        opts["cookiefile"] = cookie_file
+    return opts
 
 
-def extract_serial_name_from_url(url: str) -> str:
+def build_quality_keyboard():
+    rows = []
+    for index in range(0, len(QUALITIES), 2):
+        rows.append([
+            InlineKeyboardButton(
+                f"🎬 {quality}p",
+                callback_data=f"sn_video|{quality}",
+            )
+            for quality in QUALITIES[index:index + 2]
+        ])
+    rows.append([
+        InlineKeyboardButton("🎵 MP3 Audio", callback_data="sn_mp3")
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_cancel_keyboard(user_id):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✖️ Cancel Download", callback_data=f"sn_cancel|{user_id}")
+    ]])
+
+
+def clean_error(error):
+    return re.sub(r"\x1b\[[0-9;]*m", "", str(error or "")).strip()
+
+
+def progress_bar(percent):
     try:
-        path = urlparse(url).path or ""
-        parts = [p for p in path.split("/") if p]
-        for idx, part in enumerate(parts):
-            if part.lower() in ("shows", "tv-shows", "series", "details", "movies") and idx + 1 < len(parts):
-                candidate = parts[idx + 1]
-                if not re.fullmatch(r"[\d\-]+", candidate):
-                    words = [
-                        w.capitalize()
-                        for w in re.split(r"[-_]+", candidate)
-                        if w and not w.isdigit()
-                    ]
-                    if words:
-                        return " ".join(words)
-    except Exception:
-        pass
-    return "ZEE5_Video"
+        value = max(0, min(100, float(str(percent).replace("%", ""))))
+    except (TypeError, ValueError):
+        value = 0
+    filled = int(value // 10)
+    return "█" * filled + "░" * (10 - filled)
 
 
-def build_zee5_output_name(original_filename, custom_name, tag_label, info=None, url="", web_title=None):
-    directory = os.path.dirname(original_filename) or "downloads"
-    extension = os.path.splitext(original_filename)[1] or ".mkv"
-    info = info or {}
+def progress_hook(client, status_message, user_id, label):
+    last_update = [0.0]
 
-    if custom_name:
-        base = os.path.basename(custom_name.strip())
-        if os.path.splitext(base)[1].lower() in {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a"}:
-            base = os.path.splitext(base)[0]
-        base = sanitize_filename(base)
-    else:
-        raw_title = (
-            info.get("series")
-            or info.get("show")
-            or info.get("title")
-            or web_title
-            or os.path.splitext(os.path.basename(original_filename))[0]
-            or extract_serial_name_from_url(url)
+    def hook(data):
+        if user_id in CANCEL_REQUESTS:
+            raise yt_dlp.utils.DownloadError("Download cancelled by user")
+
+        if data.get("status") not in ("downloading", "finished"):
+            return
+
+        now = time.time()
+        if data.get("status") != "finished" and now - last_update[0] < 2.5:
+            return
+
+        percent = "100%" if data.get("status") == "finished" else clean_error(
+            data.get("_percent_str", "0%")
         )
-        base = sanitize_filename(raw_title)
+        speed = clean_error(data.get("_speed_str", "N/A"))
+        eta = clean_error(data.get("_eta_str", "N/A"))
+        text = (
+            f"📥 <b>{html.escape(label)}</b>\n\n"
+            f"<code>[{progress_bar(percent)}]</code> <b>{html.escape(percent)}</b>\n"
+            f"🚀 <b>Speed:</b> <code>{html.escape(speed)}</code>\n"
+            f"⏱️ <b>ETA:</b> <code>{html.escape(eta)}</code>"
+        )
 
-    if not base:
-        base = "ZEE5_Video"
+        async def update_message():
+            try:
+                await status_message.edit_text(
+                    text,
+                    reply_markup=build_cancel_keyboard(user_id),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
 
-    suffix = f".{tag_label}.ZEE5.WEB-DL"
-    if not base.lower().endswith(suffix.lower()):
-        base = base + suffix
-    return os.path.join(directory, base + extension)
+        try:
+            asyncio.run_coroutine_threadsafe(update_message(), client.loop)
+        except Exception:
+            pass
+        last_update[0] = now
+
+    return hook
 
 
-def get_video_duration(file_path):
+def resolve_downloaded_file(ydl, info, output_template):
+    for item in info.get("requested_downloads") or []:
+        candidate = item.get("filepath") or item.get("_filename")
+        if candidate and os.path.isfile(candidate):
+            return candidate
+
+    candidate = info.get("_filename") or ydl.prepare_filename(info)
+    if candidate and os.path.isfile(candidate):
+        return candidate
+
+    stem = os.path.splitext(candidate or output_template)[0]
+    for extension in (".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3"):
+        path = stem + extension
+        if os.path.isfile(path):
+            return path
+    return candidate
+
+
+def download_thumbnail(url, user_id):
+    if not url:
+        return None
     try:
-        parser = createParser(file_path)
-        if parser:
-            metadata = extractMetadata(parser)
-            if metadata and metadata.has("duration"):
-                return int(metadata.get("duration").seconds)
-    except Exception:
-        pass
-    return 0
-
-
-def download_thumbnail(thumbnail_url, user_id):
-    os.makedirs("thumbnails", exist_ok=True)
-    thumb_path = f"thumbnails/z5_thumb_{user_id}.jpg"
-    try:
-        response = requests.get(thumbnail_url, timeout=10)
-        if response.status_code == 200:
-            with open(thumb_path, "wb") as f:
-                f.write(response.content)
-            if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
-                return thumb_path
-    except Exception as e:
-        logger.error(f"Error downloading ZEE5 thumbnail: {e}")
+        import requests
+        THUMB_DIR.mkdir(parents=True, exist_ok=True)
+        path = THUMB_DIR / f"sun_{user_id}_{int(time.time())}.jpg"
+        response = requests.get(url, timeout=15, headers={
+            "User-Agent": "Mozilla/5.0"
+        })
+        response.raise_for_status()
+        path.write_bytes(response.content)
+        if path.stat().st_size:
+            return str(path)
+    except Exception as error:
+        LOGGER.warning("Thumbnail download failed: %s", error)
     return None
 
 
 def generate_thumbnail(video_path, user_id):
-    os.makedirs("thumbnails", exist_ok=True)
-    thumb_path = f"thumbnails/z5_auto_{user_id}.jpg"
     try:
-        cmd = [
-            "ffmpeg",
-            "-ss",
-            "00:00:05",
-            "-i",
-            video_path,
-            "-vframes",
-            "1",
-            "-q:v",
-            "2",
-            thumb_path,
-            "-y",
-        ]
-        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 0:
-            return thumb_path
-    except Exception as e:
-        logger.error(f"Error generating ZEE5 thumbnail: {e}")
-    return None
-
-
-def get_progress_bar(percentage):
-    clean_pct_str = clean_ansi(percentage).replace("%", "").strip()
-    match = re.search(r"(\d+(?:\.\d+)?)", clean_pct_str)
-    try:
-        pct = float(match.group(1)) if match else 0.0
+        THUMB_DIR.mkdir(parents=True, exist_ok=True)
+        path = THUMB_DIR / f"sun_auto_{user_id}.jpg"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-ss", "00:00:05", "-i", video_path,
+                "-frames:v", "1", "-q:v", "2", str(path),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+        return str(path) if path.is_file() and path.stat().st_size else None
     except Exception:
-        pct = 0.0
-    pct = max(0.0, min(100.0, pct))
-    completed = 10 if pct >= 100.0 else int(pct // 10)
-    completed = max(0, min(10, completed))
-    return ("█" * completed) + ("░" * (10 - completed))
+        return None
 
 
-def get_progress_hook(client, message, user_id, title="Downloading"):
-    last_update_time = 0
-
-    def progress_hook(d):
-        nonlocal last_update_time
-        if user_id in ZEE5_CANCEL_REQUESTS:
-            raise Exception("Task cancelled by user.")
-        status = d.get("status")
-        if status in ("downloading", "finished"):
-            current_time = time.time()
-            if status == "finished" or (current_time - last_update_time >= 2.5):
-                raw_pct = "100.0%" if status == "finished" else d.get("_percent_str", "0%")
-                percentage = clean_ansi(raw_pct) or ("100.0%" if status == "finished" else "0%")
-                speed = clean_ansi(d.get("_speed_str", "N/A")) or "N/A"
-                eta = clean_ansi(d.get("_eta_str", "00:00" if status == "finished" else "N/A")) or "N/A"
-                bar = get_progress_bar(percentage)
-                cancel_keyboard = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("✖️ Cancel Task", callback_data=f"z5_cancel_dl_{user_id}")]
-                ])
-                text = (
-                    f"📥 <b>{html.escape(title)}...</b>\n\n"
-                    f"<code>[{bar}]</code> <b>{html.escape(percentage)}</b>\n"
-                    f"🚀 <b>Speed:</b> <code>{html.escape(speed)}</code>\n"
-                    f"⏱️ <b>ETA:</b> <code>{html.escape(eta)}</code>"
-                )
-                try:
-                    asyncio.run_coroutine_threadsafe(
-                        message.edit_text(
-                            text,
-                            reply_markup=cancel_keyboard,
-                            parse_mode=ParseMode.HTML,
-                        ),
-                        client.loop,
-                    )
-                except Exception:
-                    pass
-                last_update_time = current_time
-
-    return progress_hook
+def get_duration(file_path):
+    try:
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries",
+                "format=duration", "-of", "default=noprint_wrappers=1:nokey=1",
+                file_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        return max(0, int(float(result.stdout.strip()))) if result.stdout.strip() else 0
+    except Exception:
+        return 0
 
 
-def _resolve_downloaded_file(ydl, info, outtmpl_path):
-    requested = info.get("requested_downloads") or []
-    if requested:
-        for item in requested:
-            candidate = item.get("filepath") or item.get("_filename")
-            if candidate and os.path.exists(candidate):
-                return candidate
-    candidate = info.get("_filename") or ydl.prepare_filename(info)
-    if candidate and os.path.exists(candidate):
-        return candidate
-    stem = os.path.splitext(candidate or outtmpl_path)[0]
-    for ext in (".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3"):
-        if os.path.exists(stem + ext):
-            return stem + ext
-    return candidate
+def final_filename(downloaded_path, title, label):
+    extension = Path(downloaded_path).suffix or ".mkv"
+    clean_title = sanitize_filename(title)
+    tag = f".{label}.WEB-DL"
+    if not clean_title.lower().endswith(tag.lower()):
+        clean_title += tag
+    return str(Path(downloaded_path).with_name(clean_title + extension))
 
 
-def register_zee5_cookie_handlers(app: Client):
+def register_handlers(app):
     @app.on_message(filters.private & filters.command("start"))
-    async def start_cmd(client, message):
+    async def start_command(client, message):
         await message.reply_text(
-            "👋 ZEE5 വീഡിയോ ലിങ്ക് അയക്കുക (`cookies.txt` ഉപയോഗിച്ച് വീഡിയോ അല്ലെങ്കിൽ MP3 ഓഡിയോ ഡൗൺലോഡ് ചെയ്ത് ടെലിഗ്രാമിൽ അയക്കും)."
+            "👋 <b>Welcome to Multi-OTT Downloader!</b>\n\n"
+            "Send a supported video or playlist link to check whether yt-dlp can access it.\n"
+            "Choose a video quality or MP3 when formats are available.\n\n"
+            "Use /help to see commands.",
+            parse_mode=ParseMode.HTML,
         )
 
-    @app.on_callback_query(filters.regex("^z5_cancel_dl_"))
-    async def cancel_zee5_task(client, callback_query: CallbackQuery):
-        user_id = callback_query.from_user.id
-        target_user_id = int(callback_query.data.split("_")[3])
-        if user_id == target_user_id:
-            ZEE5_CANCEL_REQUESTS.add(target_user_id)
-            await callback_query.answer("⚠️ Task cancellation requested...", show_alert=True)
-        else:
-            await callback_query.answer("❌ You are not authorized to cancel this task!", show_alert=True)
+    @app.on_message(filters.private & filters.command("help"))
+    async def help_command(client, message):
+        await message.reply_text(
+            "📖 <b>Commands</b>\n"
+            "/start - Start the bot\n"
+            "/help - Show help\n"
+            "/about - About this bot\n"
+            "/ping - Check bot response\n"
+            "/cancel - Cancel your active download\n\n"
+            "Place an authorized Netscape-format cookies.txt beside bot.py, or set COOKIES_FILE.\n\n"
+            "📥 <b>How to use</b>\n"
+            "1. Send a supported video URL.\n"
+            "2. Wait for video information.\n"
+            "3. Select an available quality or MP3.\n\n"
+            "Supported sites depend on the installed yt-dlp extractors. Cookies only help with content your account is authorized to access. DRM-protected or otherwise restricted streams are not supported.",
+            parse_mode=ParseMode.HTML,
+        )
 
-    @app.on_message(filters.private & filters.regex(r"https?://[^\s]*zee5\.com"))
-    async def handle_zee5_link(client, message):
+    @app.on_message(filters.private & filters.command("about"))
+    async def about_command(client, message):
+        await message.reply_text(
+            "🎬 <b>Multi-OTT Downloader</b>\n"
+            "Powered by Pyrogram and yt-dlp. Supports sites available to yt-dlp.\n"
+            "Supports available video formats, progress updates, cancellation "
+            "and Telegram uploads.",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @app.on_message(filters.private & filters.command("ping"))
+    async def ping_command(client, message):
+        await message.reply_text("🏓 <b>Pong!</b> Bot is online.", parse_mode=ParseMode.HTML)
+
+    @app.on_message(filters.private & filters.command("cancel"))
+    async def cancel_command(client, message):
         user_id = message.from_user.id
-        text = (message.text or "").strip()
-        cookie_file = get_zee5_cookie_file()
-
-        if not cookie_file:
-            await message.reply_text(
-                "⚠️ <b>cookies.txt</b> (അല്ലെങ്കിൽ <code>ZEE5_COOKIES</code>) കണ്ടെത്തിയില്ല.\n"
-                "ZEE5 കുക്കീസ് ഫയൽ ബോട്ടുള്ള ഫോൾഡറിൽ വയ്ക്കുക.",
-                parse_mode=ParseMode.HTML,
-            )
+        if user_id not in ACTIVE_DOWNLOADS:
+            await message.reply_text("ℹ️ You have no active download.")
             return
+        CANCEL_REQUESTS.add(user_id)
+        await message.reply_text("⏳ Cancellation requested...")
 
-        name_match = re.search(r"(?:^|\s)-n(?:\s+|=)(.+?)\s*$", text, flags=re.IGNORECASE)
-        url_match = re.search(r"https?://[^\s]+", text)
-        if not url_match:
-            return
-
-        url = url_match.group(0).rstrip(".,)")
-        custom_name = re.sub(r"\s+", " ", name_match.group(1).strip()) if name_match else None
-
-        status_msg = await message.reply_text("⏳ Fetching ZEE5 video info using cookies...")
-
+    @app.on_callback_query(filters.regex(r"^sn_cancel\|"))
+    async def cancel_callback(client, query: CallbackQuery):
         try:
-            ydl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "skip_download": True,
-                "noplaylist": True,
-                "cookiefile": cookie_file,
-                "nocheckcertificate": True,
-            }
+            target_id = int(query.data.split("|", 1)[1])
+        except (ValueError, IndexError):
+            await query.answer("Invalid request.", show_alert=True)
+            return
+        if query.from_user.id != target_id:
+            await query.answer("This download belongs to another user.", show_alert=True)
+            return
+        if target_id not in ACTIVE_DOWNLOADS:
+            await query.answer("No active download.", show_alert=True)
+            return
+        CANCEL_REQUESTS.add(target_id)
+        await query.answer("Cancellation requested.")
 
-            def extract_info_fast():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+    @app.on_message(
+        filters.private
+        & filters.text
+        & filters.regex(r"https?://[^\s]+")
+    )
+    async def handle_link(client, message):
+        user_id = message.from_user.id
+        match = re.search(r"https?://[^\s]+", message.text or "")
+        if not match:
+            return
+
+        url = match.group(0).rstrip(".,)")
+        if not is_supported_url(url):
+            return
+
+        if user_id in ACTIVE_DOWNLOADS:
+            await message.reply_text("⚠️ You already have an active download. Use /cancel first.")
+            return
+
+        status = await message.reply_text(f"⏳ Checking {html.escape(provider_name(url))} link with yt-dlp...")
+        try:
+            cookie_file = get_cookie_file()
+            opts = get_base_ydl_opts(cookie_file)
+            opts["skip_download"] = True
+
+            def extract_info():
+                with yt_dlp.YoutubeDL(opts) as ydl:
                     return ydl.extract_info(url, download=False)
 
-            info = await asyncio.to_thread(extract_info_fast)
-            web_title = await asyncio.to_thread(fetch_title_from_webpage, url)
-            title = info.get("series") or info.get("show") or info.get("title") or web_title or "ZEE5 Video"
+            info = await asyncio.to_thread(extract_info)
+            if not info:
+                raise RuntimeError("No video information was returned.")
 
+            title = info.get("title") or "SunNXT Video"
             thumbnail_url = info.get("thumbnail")
             if not thumbnail_url and info.get("thumbnails"):
                 thumbnail_url = info["thumbnails"][-1].get("url")
 
-            ZEE5_USER_URLS[user_id] = {
+            USER_JOBS[user_id] = {
                 "url": url,
+                "title": title,
+                "thumbnail_url": thumbnail_url,
                 "cookie_file": cookie_file,
-                "custom_name": custom_name,
-                "info": info,
-                "web_title": web_title,
             }
 
-            if thumbnail_url:
-                thumb = await asyncio.to_thread(download_thumbnail, thumbnail_url, user_id)
-                if thumb:
-                    ZEE5_USER_THUMBNAILS[f"yt_{user_id}"] = thumb
-
-            caption_text = (
-                f"🎬 <b>{html.escape(str(title))}</b>\n\n"
-                f"👇 <b>ക്വാളിറ്റി അല്ലെങ്കിൽ MP3 തിരഞ്ഞെടുക്കുക:</b>"
+            caption = (
+                f"🎬 <b>{html.escape(title)}</b>\n\n"
+                "👇 <b>Select video quality or audio:</b>\n"
+                "<i>Only formats actually provided by the source can be downloaded.</i>"
             )
-            markup = build_zee5_buttons()
+            keyboard = build_quality_keyboard()
+            thumb = await asyncio.to_thread(download_thumbnail, thumbnail_url, user_id)
 
-            if thumbnail_url:
+            if thumb:
                 try:
                     await message.reply_photo(
-                        photo=thumbnail_url,
-                        caption=caption_text,
-                        reply_markup=markup,
+                        photo=thumb,
+                        caption=caption,
+                        reply_markup=keyboard,
                         parse_mode=ParseMode.HTML,
                     )
-                    await status_msg.delete()
+                    await status.delete()
+                    try:
+                        os.remove(thumb)
+                    except OSError:
+                        pass
                     return
                 except Exception:
-                    pass
+                    try:
+                        os.remove(thumb)
+                    except OSError:
+                        pass
 
-            await status_msg.edit_text(caption_text, reply_markup=markup, parse_mode=ParseMode.HTML)
+            await status.edit_text(
+                caption, reply_markup=keyboard, parse_mode=ParseMode.HTML
+            )
 
-        except Exception as e:
-            logger.exception("ZEE5 info error: %s", e)
-            await status_msg.edit_text(
-                f"❌ Could not fetch ZEE5 info.\n<code>{html.escape(clean_ansi(e)[:500])}</code>",
+        except Exception as error:
+            LOGGER.exception("Sun NXT link check failed")
+            reason = clean_error(error)
+            await status.edit_text(
+                "❌ <b>Could not read this link.</b>\n\n"
+                f"<code>{html.escape(reason[:900])}</code>\n\n"
+                "The link may require an authorized cookies.txt file, may be "
+                "unsupported by yt-dlp, or may use DRM/restricted streaming.",
                 parse_mode=ParseMode.HTML,
             )
 
-    async def _process_download_and_upload(client, callback_query: CallbackQuery, mode: str, quality: int | None = None):
-        user_id = callback_query.from_user.id
-        user_data = ZEE5_USER_URLS.get(user_id)
-        if not user_data:
-            await callback_query.answer("❌ Link expired. Send the link again.", show_alert=True)
+    async def process_download(client, query, mode, quality=None):
+        user_id = query.from_user.id
+        job = USER_JOBS.get(user_id)
+        if not job:
+            await query.answer("Link expired. Send the link again.", show_alert=True)
+            return
+        if user_id in ACTIVE_DOWNLOADS:
+            await query.answer("A download is already running.", show_alert=True)
             return
 
-        url = user_data["url"]
-        cookie_file = user_data.get("cookie_file") or get_zee5_cookie_file()
-        custom_name = user_data.get("custom_name")
-        info_meta = user_data.get("info") or {}
-        web_title = user_data.get("web_title")
-
+        ACTIVE_DOWNLOADS.add(user_id)
+        CANCEL_REQUESTS.discard(user_id)
         try:
-            await callback_query.message.delete()
+            await query.answer()
         except Exception:
             pass
 
-        cancel_keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✖️ Cancel Task", callback_data=f"z5_cancel_dl_{user_id}")]
-        ])
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
 
-        is_mp3 = mode == "mp3"
-        label_text = "MP3 Audio" if is_mp3 else f"{quality}p"
-        status_msg = await client.send_message(
-            chat_id=callback_query.message.chat.id,
-            text=f"⏳ Downloading ZEE5 ({label_text})...",
-            reply_markup=cancel_keyboard,
+        label = "MP3 Audio" if mode == "mp3" else f"{quality}p"
+        status = await client.send_message(
+            query.message.chat.id,
+            f"⏳ Preparing {html.escape(provider_name(job['url']))} {label} download...",
+            reply_markup=build_cancel_keyboard(user_id),
         )
 
-        filename = None
-        thumb_path = None
+        downloaded_path = None
+        final_path = None
+        generated_thumb = None
+        downloaded_thumb = None
 
         try:
-            os.makedirs("downloads", exist_ok=True)
-            outtmpl_path = "downloads/%(title)s.%(ext)s"
+            DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            title = sanitize_filename(job.get("title"))
+            output_template = str(DOWNLOAD_DIR / "%(title).150B.%(ext)s")
+            opts = get_base_ydl_opts(job.get("cookie_file"))
+            opts.update({
+                "outtmpl": output_template,
+                "progress_hooks": [
+                    progress_hook(client, status, user_id, f"Downloading {label}")
+                ],
+            })
 
-            if is_mp3:
-                ydl_opts = {
+            if mode == "mp3":
+                opts.update({
                     "format": "bestaudio/best",
-                    "outtmpl": outtmpl_path,
-                    "noplaylist": True,
-                    "cookiefile": cookie_file,
-                    "nocheckcertificate": True,
-                    "progress_hooks": [get_progress_hook(client, status_msg, user_id, "Extracting MP3")],
                     "postprocessors": [{
                         "key": "FFmpegExtractAudio",
                         "preferredcodec": "mp3",
                         "preferredquality": "192",
                     }],
-                }
+                })
             else:
-                fmt = f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]/best"
-                ydl_opts = {
-                    "format": fmt,
-                    "outtmpl": outtmpl_path,
-                    "noplaylist": True,
-                    "merge_output_format": "mkv",
-                    "cookiefile": cookie_file,
-                    "nocheckcertificate": True,
-                    "progress_hooks": [get_progress_hook(client, status_msg, user_id, f"Downloading {quality}p")],
-                }
+                opts.update({
+                    "format": (
+                        f"bestvideo[height<={quality}]+bestaudio/"
+                        f"best[height<={quality}]/best"
+                    ),
+                    "merge_output_format": "mp4",
+                })
 
-            def do_dl():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    if user_id in ZEE5_CANCEL_REQUESTS:
-                        raise Exception("Task cancelled by user.")
-                    inf = ydl.extract_info(url, download=True)
-                    resolved = _resolve_downloaded_file(ydl, inf, outtmpl_path)
-                    if is_mp3 and resolved:
-                        mp3_file = os.path.splitext(resolved)[0] + ".mp3"
-                        if os.path.isfile(mp3_file):
-                            return mp3_file, inf
-                    return resolved, inf
+            def do_download():
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(job["url"], download=True)
+                    path = resolve_downloaded_file(ydl, info, output_template)
+                    if mode == "mp3" and path:
+                        mp3_path = str(Path(path).with_suffix(".mp3"))
+                        if os.path.isfile(mp3_path):
+                            path = mp3_path
+                    return path, info
 
-            filename, dl_info = await asyncio.to_thread(do_dl)
-            if not filename or not os.path.isfile(filename):
-                raise RuntimeError("Download failed. Check cookies or stream availability.")
+            downloaded_path, info = await asyncio.to_thread(do_download)
+            if user_id in CANCEL_REQUESTS:
+                raise yt_dlp.utils.DownloadError("Download cancelled by user")
+            if not downloaded_path or not os.path.isfile(downloaded_path):
+                raise RuntimeError("Downloaded file was not found.")
 
-            tag_label = "MP3" if is_mp3 else f"{quality}p"
-            final_path = build_zee5_output_name(
-                filename,
-                custom_name,
-                tag_label,
-                info=dl_info or info_meta,
-                url=url,
-                web_title=web_title,
-            )
-            if os.path.abspath(filename) != os.path.abspath(final_path):
+            actual_title = info.get("title") or title
+            final_path = final_filename(downloaded_path, actual_title, label)
+            if os.path.abspath(downloaded_path) != os.path.abspath(final_path):
                 if os.path.exists(final_path):
                     os.remove(final_path)
-                os.rename(filename, final_path)
-            filename = final_path
+                os.replace(downloaded_path, final_path)
+                downloaded_path = final_path
 
-            await status_msg.edit_text("📤 Uploading to Telegram...", reply_markup=cancel_keyboard)
-            file_name = os.path.basename(filename)
+            await status.edit_text(
+                "📤 <b>Download complete. Uploading to Telegram...</b>",
+                reply_markup=build_cancel_keyboard(user_id),
+                parse_mode=ParseMode.HTML,
+            )
 
-            if is_mp3:
+            file_name = os.path.basename(final_path)
+            if mode == "mp3":
                 await client.send_audio(
-                    chat_id=callback_query.message.chat.id,
-                    audio=filename,
-                    title=file_name,
+                    chat_id=query.message.chat.id,
+                    audio=final_path,
+                    title=actual_title[:64],
                     caption=f"🎵 <b>{html.escape(file_name)}</b>",
                     parse_mode=ParseMode.HTML,
                 )
             else:
-                if f"yt_{user_id}" in ZEE5_USER_THUMBNAILS and os.path.exists(ZEE5_USER_THUMBNAILS[f"yt_{user_id}"]):
-                    thumb_path = ZEE5_USER_THUMBNAILS[f"yt_{user_id}"]
-                if not thumb_path or not os.path.exists(thumb_path):
-                    thumb_path = generate_thumbnail(filename, user_id)
-
-                duration = get_video_duration(filename)
+                downloaded_thumb = await asyncio.to_thread(
+                    download_thumbnail, job.get("thumbnail_url"), user_id
+                )
+                if not downloaded_thumb:
+                    generated_thumb = await asyncio.to_thread(
+                        generate_thumbnail, final_path, user_id
+                    )
+                thumb = downloaded_thumb or generated_thumb
                 await client.send_video(
-                    chat_id=callback_query.message.chat.id,
-                    video=filename,
+                    chat_id=query.message.chat.id,
+                    video=final_path,
                     file_name=file_name,
-                    duration=duration,
-                    thumb=thumb_path,
-                    caption=f"📹 <b>{html.escape(file_name)}</b>\n🎯 Quality: <b>{quality}p</b>",
+                    duration=get_duration(final_path),
+                    thumb=thumb,
+                    supports_streaming=True,
+                    caption=(
+                        f"🎬 <b>{html.escape(file_name)}</b>\n"
+                        f"🎯 Quality: <b>{quality}p (maximum requested)</b>"
+                    ),
                     parse_mode=ParseMode.HTML,
                 )
 
-            await status_msg.delete()
+            await status.delete()
 
-        except Exception as e:
-            cancelled = user_id in ZEE5_CANCEL_REQUESTS or "cancelled" in str(e).lower()
+        except Exception as error:
+            cancelled = user_id in CANCEL_REQUESTS
+            LOGGER.exception("Download failed for user %s", user_id)
             try:
-                await status_msg.edit_text(
-                    "❌ Task Cancelled successfully!" if cancelled else f"❌ Download failed: {html.escape(clean_ansi(e)[:600])}",
-                    parse_mode=ParseMode.HTML,
+                message = (
+                    "❌ <b>Download cancelled.</b>"
+                    if cancelled or "cancel" in str(error).lower()
+                    else "❌ <b>Download failed.</b>\n\n"
+                         f"<code>{html.escape(clean_error(error)[:900])}</code>"
                 )
+                await status.edit_text(message, parse_mode=ParseMode.HTML)
             except Exception:
                 pass
         finally:
-            if filename and os.path.exists(filename):
-                try:
-                    os.remove(filename)
-                except Exception:
-                    pass
-            if thumb_path and "thumbnails/z5_auto_" in thumb_path and os.path.exists(thumb_path):
-                try:
-                    os.remove(thumb_path)
-                except Exception:
-                    pass
-            if f"yt_{user_id}" in ZEE5_USER_THUMBNAILS:
-                try:
-                    os.remove(ZEE5_USER_THUMBNAILS[f"yt_{user_id}"])
-                    del ZEE5_USER_THUMBNAILS[f"yt_{user_id}"]
-                except Exception:
-                    pass
-            ZEE5_CANCEL_REQUESTS.discard(user_id)
+            ACTIVE_DOWNLOADS.discard(user_id)
+            CANCEL_REQUESTS.discard(user_id)
+            USER_JOBS.pop(user_id, None)
+            for temporary_path in (downloaded_path, final_path, downloaded_thumb, generated_thumb):
+                if temporary_path:
+                    try:
+                        path_obj = Path(temporary_path)
+                        if path_obj.is_file():
+                            path_obj.unlink()
+                    except OSError:
+                        pass
 
-    @app.on_callback_query(filters.regex(r"^z5_vid\|"))
-    async def z5_video_callback(client, callback_query: CallbackQuery):
-        q = int(callback_query.data.split("|")[1])
-        await _process_download_and_upload(client, callback_query, mode="video", quality=q)
+    @app.on_callback_query(filters.regex(r"^sn_video\|(?:240|360|480|720|1080)$"))
+    async def video_callback(client, query: CallbackQuery):
+        try:
+            quality = int(query.data.split("|", 1)[1])
+        except (ValueError, IndexError):
+            await query.answer("Invalid quality selection.", show_alert=True)
+            return
+        await process_download(client, query, "video", quality)
 
-    @app.on_callback_query(filters.regex(r"^z5_mp3$"))
-    async def z5_mp3_callback(client, callback_query: CallbackQuery):
-        await _process_download_and_upload(client, callback_query, mode="mp3", quality=None)
+    @app.on_callback_query(filters.regex(r"^sn_mp3$"))
+    async def mp3_callback(client, query: CallbackQuery):
+        await process_download(client, query, "mp3")
 
 
-app = Client(
-    "zee5_cookie_bot",
-    api_id=API_ID,
-    api_hash=API_HASH,
-    bot_token=BOT_TOKEN,
-)
+def main():
+    validate_config()
+    app = Client(
+        "sunnxt_downloader_bot",
+        api_id=API_ID,
+        api_hash=API_HASH,
+        bot_token=BOT_TOKEN,
+    )
+    register_handlers(app)
+    LOGGER.info("Multi-OTT Downloader bot starting...")
+    app.run()
 
-register_zee5_cookie_handlers(app)
 
 if __name__ == "__main__":
-    print("🤖 ZEE5 Cookie Downloader Bot started...")
-    app.run()
+    main()
